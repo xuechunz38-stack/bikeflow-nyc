@@ -1,15 +1,142 @@
 # BikeFlow NYC
 
 Predicts which Citi Bike stations in NYC may run out of bikes or docks by the
-end of the next hour. See the project spec (v2) for the full requirements.
+end of the next hour.
 
-## Overview (B)
+**Team:** Xuechun Zhao (A), Chien Zhang (B), Chen Liu (C). Each section
+below names its author; task numbers such as A1, B4 and C2 are the same ones
+used in code docstrings and pull request titles.
 
-## Setup and running (B)
+This README is the technical guide: how to run the project and how each part
+works. What we found, the model results, design choices and limitations are in
+the [project report](docs/report.pdf).
 
-## Architecture (B)
+## Overview (Chien Zhang)
 
-## Data sources and cleaning (A)
+Citi Bike riders often reach a station with no bikes, or with no free dock to
+return one. BikeFlow NYC combines three months of trip history (about 15.2
+million rides), live station status and weather to predict, every hour, which
+of about 2,400 stations will be empty or full by the end of the next hour, and
+shows them on a map. It runs as one pipeline: Polars for cleaning,
+PostgreSQL for storage, Airflow for scheduling, a Poisson model, a Streamlit
+dashboard, all started by Docker Compose and tested in GitHub Actions.
+
+Repository layout:
+
+```
+bikeflow/          Python package: ingest/, transform/, quality/, load/, model/, db.py
+dags/              Airflow DAGs (they only call functions from bikeflow/)
+dashboard/app.py   Streamlit app
+sql/               schema.sql, views.sql, analysis/ (6 queries)
+scripts/           backfill_status.py, init_db.py, plot_analysis.py
+tests/             pytest, with small real-data fixtures
+docker/            airflow.Dockerfile, app.Dockerfile
+docs/              architecture.md (diagrams + ERD), report.pdf, images/
+```
+
+## Setup and running (Chien Zhang)
+
+**Requirements:** Docker Desktop (give it at least 4 GB of memory), git, and
+about 5 GB of free disk for three months of trip data. Python is only needed
+to run the tests outside Docker.
+
+```bash
+git clone https://github.com/xuechunz38-stack/bikeflow-nyc.git
+cd bikeflow-nyc
+```
+
+Then follow these steps **in this order** (each step needs the one before):
+
+1. **Start the services.**
+   ```bash
+   cp .env.example .env
+   make up
+   ```
+   This builds two images and starts `postgres` (port 5432), `airflow`
+   (http://localhost:8080) and `dashboard` (http://localhost:8501). The
+   tables and the risk view are created automatically on the first start.
+   The Airflow user is `admin`; print the password with
+   `docker compose exec airflow cat /opt/airflow/standalone_admin_password.txt`.
+
+2. **Load the history in Airflow** (http://localhost:8080). Run
+   `weather_history` once, then run `trips_monthly` three times with
+   `month` = `2026-07`, `2026-08` and `2026-09` (*Trigger DAG w/ config*).
+   Each month downloads about 1 GB of trips, so allow a few minutes per month.
+
+3. **Load the live-status history** collected since 2026-11-22:
+   ```bash
+   make backfill
+   ```
+
+4. **Train the models** (about a minute):
+   ```bash
+   make train
+   ```
+
+5. **Turn on the live DAGs.** In Airflow, switch on `gbfs_status` and
+   `forecast_hourly`, and trigger each once by hand.
+
+6. **Open the dashboard** at http://localhost:8501.
+
+| Command | What it does |
+|---|---|
+| `make up` / `make down` | start / stop all services (data is kept) |
+| `make logs` | follow the logs of all services |
+| `make test` | run the tests on your machine against the compose Postgres |
+| `make lint` | `ruff check .` |
+| `make train` | train the models and write `artifacts/` |
+| `make backfill` | load the GBFS status history from the collector repo |
+| `docker compose down -v` | **delete the database volume**; needed after changing `sql/schema.sql` or `sql/views.sql`, because they only run on an empty volume |
+
+To run the tests on your machine: `python3.12 -m venv .venv && source
+.venv/bin/activate && pip install -r requirements.txt`, then `make up` (for
+Postgres) and `make test`.
+
+**Troubleshooting.** *"port is already allocated"*: another container or
+program is using 5432, 8080 or 8501; `docker ps` shows which one, stop it.
+*A DAG is red*: open the failed task's log in Airflow. `trips_monthly` stops
+on purpose at `run_checks` when a month fails a quality check; the numbers are
+in `data/processed/quality/quality_YYYYMM.json`.
+
+## Architecture (Chien Zhang)
+
+```mermaid
+flowchart LR
+    S["4 sources<br/>trips · stations · live status · weather"] --> A["A · ingest & transform<br/>Polars → Parquet F1–F5"]
+    A --> L["B · loaders<br/>COPY + upsert"]
+    S --> G["B · live status<br/>every 15 min"]
+    L --> PG[("PostgreSQL<br/>5 tables")]
+    G --> PG
+    PG --> T["C · train<br/>Poisson ×2"]
+    T --> P["C · predict<br/>hourly"]
+    P --> PG
+    PG --> V["v_station_risk<br/>SQL view"] --> D["Streamlit<br/>dashboard"]
+```
+
+The work is split into three stages that only talk through **fixed
+contracts**: A writes Parquet files with fixed paths and schemas (F1–F5), B
+loads them into five PostgreSQL tables, and C reads the tables, writes
+forecasts back, and serves the dashboard from one SQL view. Airflow runs every
+step except training; Docker Compose starts Postgres, Airflow and Streamlit
+with one `make up`.
+
+**Full diagrams are in [`docs/architecture.md`](docs/architecture.md):** the
+complete data flow, the four Airflow DAGs and their task order, the file
+contracts, the **ERD** of the five tables with design notes, the Docker
+deployment and the CI pipeline.
+
+| DAG | Schedule | Tasks |
+|---|---|---|
+| `trips_monthly` | manual, per month | download → stations → load stations → station-hour → quality checks → load |
+| `weather_history` | manual | fetch history → load |
+| `gbfs_status` | every 15 min | fetch live status → load |
+| `forecast_hourly` | hourly at :05 | fetch forecast → load → predict the next 24 h |
+
+## Data sources and cleaning (Xuechun Zhao)
+
+All numbers in this README and in the report come from one clean run on
+2026-11-29. The station list (F1) is downloaded live from GBFS, so a later run
+can differ slightly when stations are added or removed.
 
 ### Sources
 
@@ -64,9 +191,9 @@ In this order:
 
 | Month | Stations | Rows (= stations × hours) | Pickups | Drop-offs |
 |---|---|---|---|---|
-| 2026-07 | 2,276 | 1,693,344 (× 744) | 4,944,030 | 4,932,465 |
-| 2026-08 | 2,323 | 1,728,312 (× 744) | 5,215,361 | 5,204,483 |
-| 2026-09 | 2,361 | 1,699,920 (× 720) | 4,961,142 | 4,950,429 |
+| 2026-07 | 2,275 | 1,692,600 (× 744) | 4,941,731 | 4,930,152 |
+| 2026-08 | 2,322 | 1,727,568 (× 744) | 5,213,176 | 5,202,297 |
+| 2026-09 | 2,360 | 1,699,200 (× 720) | 4,959,009 | 4,948,284 |
 
 ### Quality checks (A5 `run_checks`, file F5)
 
@@ -78,9 +205,9 @@ with a start code. All three months pass:
 
 | Month | Raw rows | Valid rides | Dropped by duration | Start missing | Start matched | End missing | End matched |
 |---|---|---|---|---|---|---|---|
-| 2026-07 | 4,993,137 | 4,991,171 | 1,097 | 0.07% | 99.12% | 0.30% | 99.12% |
-| 2026-08 | 5,246,236 | 5,243,546 | 1,236 | 0.06% | 99.53% | 0.27% | 99.53% |
-| 2026-09 | 4,982,855 | 4,981,268 | 1,038 | 0.07% | 99.67% | 0.29% | 99.67% |
+| 2026-07 | 4,993,137 | 4,991,171 | 1,097 | 0.07% | 99.08% | 0.30% | 99.07% |
+| 2026-08 | 5,246,236 | 5,243,546 | 1,236 | 0.06% | 99.49% | 0.27% | 99.48% |
+| 2026-09 | 4,982,855 | 4,981,268 | 1,038 | 0.07% | 99.62% | 0.29% | 99.63% |
 
 - *Missing* = the ride has no station id, or it does not normalize (e.g.
   system ids like `SYS016`). *Matched* = of the codes that normalize, the
@@ -112,113 +239,42 @@ on those fixtures (clean → F2 → weather → B's loaders) and checks that eve
 table has exactly the rows of its file. It writes into a throwaway schema,
 so it never touches real data.
 
-## SQL analysis (A)
+## SQL analysis (Xuechun Zhao)
 
-Five queries in `sql/analysis/` (A7), run on the loaded July–September 2026
-data. Each file starts with the question it answers. Peak hours are
-`hour_start` 7 and 8 (07:00–09:00) and 17 and 18 (17:00–19:00). Run one with:
+Six queries in `sql/analysis/` answer questions about the July–September
+2026 data. Each file starts with the question it answers and its definitions.
+Peak hours are `hour_start` 7 and 8 (07:00–09:00) and 17 and 18 (17:00–19:00).
+**The results, with charts, are in the [project report](docs/report.pdf) (section 4).**
+
+| File | Question | SQL used |
+|---|---|---|
+| `01_peak_top_stations.sql` | Which 10 stations are busiest in the morning and evening peaks? | CTE, `RANK()` window function |
+| `02_weekday_morning_net_outflow.sql` | Which stations lose the most bikes on weekday mornings? | CTE, `AVG` |
+| `03_rain_vs_dry.sql` | Are there fewer pickups when it rains? | CTE, join with `weather_hour` |
+| `04_weekday_hour_profile.sql` | How does demand change by day of week and hour? (168 rows) | CTE, `EXTRACT(ISODOW …)` |
+| `05_september_mae_by_station.sql` | At which stations is the model most wrong in September? | CTE, join with `forecast_hour` |
+| `06_station_peak_net_flow.sql` | Where do bikes flow in the weekday commute? (one row per station, with location) | CTE, `FILTER` aggregates |
+
+Run one query:
 
 ```bash
 docker compose exec -T postgres psql -U bikeflow -d bikeflow < sql/analysis/01_peak_top_stations.sql
 ```
 
-**1. Busiest stations in the peaks** (`01_peak_top_stations.sql`,
-`RANK()` window function). Average pickups per peak hour:
+Export all results to CSV and redraw the report's charts:
 
-| Rank | Morning (07–09) | Avg | Evening (17–19) | Avg |
-|---|---|---|---|---|
-| 1 | E 33 St & 1 Ave | 33.88 | 9 Ave & W 33 St | 64.89 |
-| 2 | Park Ave & E 42 St | 33.24 | W 21 St & 6 Ave | 61.09 |
-| 3 | Pier 61 at Chelsea Piers | 29.75 | Pier 61 at Chelsea Piers | 57.24 |
-| 4 | W 43 St & 10 Ave | 27.85 | Broadway & W 25 St | 55.67 |
-| 5 | W 44 St & 11 Ave | 26.41 | Park Ave & E 42 St | 53.18 |
-| 6 | W 31 St & 7 Ave | 25.36 | E 17 St & Broadway | 49.66 |
-| 7 | Riverside Blvd & W 67 St | 24.85 | W 31 St & 7 Ave | 46.56 |
-| 8 | 11 Ave & W 41 St | 24.74 | 10 Ave & W 14 St | 46.36 |
-| 9 | FDR Drive & E 35 St | 24.08 | Broadway & E 21 St | 44.41 |
-| 10 | W 21 St & 6 Ave | 24.07 | 7 Ave & Central Park S | 44.18 |
+```bash
+mkdir -p data/analysis
+for f in sql/analysis/*.sql; do
+  docker compose exec -T postgres psql -U bikeflow -d bikeflow --csv < "$f" > "data/analysis/$(basename "$f" .sql).csv"
+done
+pip install matplotlib        # only needed for the charts
+python scripts/plot_analysis.py   # writes docs/images/analysis_*.png
+```
 
-The evening peak is about twice as busy as the morning peak. Park Ave &
-E 42 St (next to Grand Central), Pier 61 and W 31 St & 7 Ave (next to Penn
-Station) are in both lists.
+Query 5 needs `make train` first, because it reads the September predictions.
 
-**2. Largest net outflow on weekday mornings** (`02_weekday_morning_net_outflow.sql`,
-CTE). Average drop-offs − pickups per hour, Monday–Friday 07–09:
-
-| Station | Net per hour |
-|---|---|
-| W 43 St & 10 Ave | −26.92 |
-| Riverside Blvd & W 67 St | −26.05 |
-| W 44 St & 11 Ave | −24.90 |
-| FDR Drive & E 35 St | −23.05 |
-| E 10 St & Ave A | −21.83 |
-| E 6 St & Ave B | −19.27 |
-| E 2 St & Ave B | −19.05 |
-| W 59 St & 10 Ave | −19.02 |
-| E 7 St & Ave B | −18.77 |
-| E 11 St & Ave B | −17.73 |
-
-These are mostly residential areas (Hell's Kitchen west of 10 Ave, the Upper West
-Side riverside, the East Village) where people ride out to work. This is
-net outflow, not "most likely to run out": whether a station empties also
-depends on how many bikes it starts with.
-
-**3. Rain vs dry hours** (`03_rain_vs_dry.sql`). System-wide pickups per
-hour:
-
-| Weather | Hours | Avg pickups per hour |
-|---|---|---|
-| Dry | 1,692 | 7,062.3 |
-| Rain (`precipitation_mm > 0`) | 516 | 6,145.4 |
-
-Rainy hours have about 13% fewer pickups. This is a plain comparison, not a
-causal estimate: it does not control for hour of day or day of week.
-
-**4. Day of week × hour** (`04_weekday_hour_profile.sql`, 168 rows). Summary
-of the system-wide average pickups per hour:
-
-| Day | Busiest hour | Pickups | 08:00 | Quietest hour |
-|---|---|---|---|---|
-| Mon | 17:00 | 15,754 | 9,816 | 03:00 |
-| Tue | 17:00 | 16,769 | 13,785 | 03:00 |
-| Wed | 17:00 | 17,978 | 14,267 | 03:00 |
-| Thu | 17:00 | 15,387 | 13,490 | 03:00 |
-| Fri | 17:00 | 16,269 | 10,390 | 03:00 |
-| Sat | 15:00 | 12,240 | 4,504 | 05:00 |
-| Sun | 14:00 | 11,228 | 2,954 | 05:00 |
-
-Weekdays have two commute peaks (08:00 and 17:00); weekends have one broad
-afternoon peak. Monday and Friday mornings are lower than Tuesday–Thursday,
-which may reflect hybrid work; Labor Day (Mon 9/7) also lowers the Monday average.
-
-**5. Stations the model predicts worst** (`05_september_mae_by_station.sql`).
-Pickup MAE of `poisson_v1` in September (C2's evaluation predictions in
-`forecast_hour`) joined with the actual counts:
-
-| Station | Pickup MAE | Avg actual pickups per hour |
-|---|---|---|
-| 7 Ave & Central Park S | 12.48 | 13.31 |
-| 9 Ave & W 33 St | 11.29 | 20.81 |
-| Park Ave & E 42 St | 10.74 | 20.18 |
-| Central Park S & 6 Ave | 10.66 | 18.47 |
-| Pier 61 at Chelsea Piers | 10.34 | 23.43 |
-| W 22 St & 10 Ave | 9.48 | 6.52 |
-| Lafayette St & Astor Pl | 9.14 | 15.80 |
-| 10 Ave & W 28 St | 8.97 | 16.31 |
-| W 21 St & 6 Ave | 8.95 | 24.03 |
-| W 31 St & 7 Ave | 8.66 | 21.27 |
-
-Each station has all 720 September hours. The overall pickup MAE is about
-1.7 trips per station-hour, so these stations are 5–7 times worse than
-average. Most are the busiest stations from query 1; the error grows with
-volume. Two stand out: the Central Park South stations (12.5 and 10.7) are
-probably leisure stations whose demand follows weather and weekends more
-than the hour of day, and W 22 St & 10 Ave has an MAE above its own average
-demand (9.5 vs 6.5), so its September demand may have changed from
-July–August. These are the stations where the shared hour-of-day curve of
-the Poisson model fits worst (see the Model section).
-
-## Model (C)
+## Model (Chen Liu)
 
 ### What the model predicts
 
@@ -262,33 +318,9 @@ predicted. Rows without weather are dropped, so the output never has nulls.
    `metrics.json`, and the September predictions written to `forecast_hour`
    (`model_version = poisson_v1`), which A's SQL query 5 uses.
 
-**Results (September, mean absolute error, trips per station-hour):**
-
-| Target | Poisson model | Baseline |
-|---|---|---|
-| Pickups | 1.724 | **1.582** |
-| Dropoffs | 1.748 | **1.581** |
-
-Training rows: 1,000,000 · Evaluation rows: 1,669,680 · Stations evaluated: 2,319 · New stations excluded: 42
-
-**The Poisson model is worse than the baseline, and we report it as is.**
-The reason is the model's structure. In a Poisson regression the hour-of-day
-effect is a single curve shared by all stations. Each station only gets one
-"how busy" multiplier (`log_mean_*`). Real stations have very different
-daily shapes: near homes, people take bikes out in the morning; near offices,
-they bring them in. The baseline keeps a separate average for every station,
-hour and weekday/weekend group, so each station effectively has its own
-curve. The dashboard's station detail chart shows such a profile (see below).
-
-We also ruled out non-convergence. scikit-learn warns that L-BFGS stops at
-300 iterations. With `max_iter=2000` the fit converges after 602 iterations,
-but pickups MAE only moves from 1.7236 to 1.7242, so the warning is not what
-makes the model worse.
-
-**Evaluation weather vs live weather:** the September evaluation uses
-*observed historical* weather. Live predictions (C3) use the *forecast*
-weather, which has its own errors, so live accuracy should be expected to be
-somewhat lower than the numbers above.
+The September results (model vs baseline) and why the model loses to the
+baseline are discussed in the [project report](docs/report.pdf) (section 4.2). `make train` also writes
+them to `artifacts/metrics.json`, which the dashboard shows.
 
 ### Live predictions (C3, `bikeflow/model/predict.py`)
 
@@ -331,7 +363,7 @@ required station cases, r = 2/3 for a snapshot at minute 20, and `window_end`
 for snapshots at :55 and :05. Test times are built relative to the database's
 `LOCALTIMESTAMP`, because the view's notion of "now" cannot be frozen.
 
-## Dashboard (C)
+## Dashboard (Chen Liu)
 
 `dashboard/app.py` is a Streamlit app at **http://localhost:8501** (the
 `dashboard` service in `compose.yaml`). From top to bottom it has six parts:
@@ -357,8 +389,6 @@ for snapshots at :55 and :05. Test times are built relative to the database's
 All database reads are cached with `st.cache_data(ttl=60)`, so the page
 re-queries at most once a minute however many people have it open.
 
-![Dashboard: metrics, risk map and stations at risk](docs/images/dashboard_map_table.png)
-
 ![Dashboard: station detail and model performance](docs/images/dashboard_detail_metrics.png)
 
 In the station detail above (1 Ave & E 110 St), pickups exceed dropoffs from
@@ -366,17 +396,16 @@ In the station detail above (1 Ave & E 110 St), pickups exceed dropoffs from
 pattern is what the baseline captures and the shared-curve Poisson model
 does not.
 
-## Undercurrents (all)
+## Undercurrents of data engineering (all three)
 
-### Data governance (A)
+### Data governance (Xuechun Zhao)
 
 - **One definition per term.** `station_code`, `hour_start`, valid ride,
-  pickups and drop-offs each have one definition in the spec (section 2),
-  and the code follows it. `normalize_station_code` is written once (A3) and
+  pickups and drop-offs each have one written definition, agreed by the team
+  before coding, and the code follows it. `normalize_station_code` is written once (A3) and
   imported everywhere else, including F1, so trip ids and GBFS ids cannot
   drift apart.
-- **Fixed file contracts.** F1–F5 have fixed paths, columns and types (spec
-  section 4). Producers build them with explicit schemas and tests check
+- **Fixed file contracts.** F1–F5 have fixed paths, columns and types. Producers build them with explicit schemas and tests check
   the schema, so a changed column type fails a test instead of reaching the
   database.
 - **Quality gate with a record.** Every month's run writes
@@ -386,13 +415,13 @@ does not.
   month's numbers can be compared later.
 - **Decisions are written down, not guessed.** When real data broke a rule
   (two GBFS stations normalizing to `5303.06`), A2 stopped with an error,
-  the team chose a rule, and it was added to the spec. The code raises an
+  the team chose a rule, and it was written down. The code raises an
   error for any future conflict it cannot resolve the same way.
 - **Raw data is never edited or committed.** Raw CSVs are only read;
   cleaning happens in code, so every output can be rebuilt from the source.
   `data/`, `artifacts/` and `.env` are in `.gitignore`.
 
-### Efficiency (A)
+### Efficiency (Xuechun Zhao)
 
 - **Lazy, columnar processing.** `clean_trips` scans the month's CSVs with
   polars' lazy API, so filters and the `ride_id` dedup run in one optimized
@@ -411,7 +440,7 @@ does not.
   F2 (about 5.1 million rows) plus F1, F3 and F4 is a few MB, and B's loaders
   move it into Postgres with `COPY` instead of row-by-row inserts.
 
-### Observability (C)
+### Observability (Chen Liu)
 
 - **Model quality is recorded, not just printed.** Every `make train` writes
   `artifacts/metrics.json` (model and baseline MAE, row and station counts,
@@ -432,7 +461,7 @@ does not.
 - **Tests pin the expected behavior.** `test_risk_view.py`, `test_features.py`
   and `test_predict.py` run in CI on every pull request.
 
-### Scalability (C)
+### Scalability (Chen Liu)
 
 - **Bulk I/O instead of row-by-row.** Training reads about 5 million rows with
   `COPY ... TO STDOUT` into polars, and predictions are written with `COPY`
@@ -452,38 +481,122 @@ does not.
 - **What we would change at a larger scale:** partition `forecast_hour` by
   time and drop old live forecasts; make `v_station_risk` a materialized view
   refreshed after each prediction run; train per-station or clustered models
-  in parallel; move history to columnar storage. These are left out on
-  purpose to keep the course scope (spec section 1).
+  in parallel; move history to columnar storage.. These are left out on
+  purpose to keep the course scope.
 
-## Limitations (all)
+### Reliability (Chien Zhang)
 
-Model, risk view and dashboard (C):
+- **Every load can be re-run safely.** All loaders `COPY` into a temp table
+  and then `INSERT … ON CONFLICT DO UPDATE` on the primary key, inside one
+  transaction. Running a DAG twice never duplicates rows, and a load that
+  fails halfway rolls back completely. Each loader has a test that loads the
+  same file twice and checks that the row count does not change.
+- **Bad trip months never reach the fact table.** In `trips_monthly`,
+  `run_checks` sits between building the station-hour table and loading it;
+  if a quality threshold fails, the task turns red and that month is not
+  written to `fact_station_hour` (`dim_station` is loaded earlier and is not
+  gated).
+- **Retries and no overlapping runs.** `gbfs_status` and `forecast_hourly`
+  retry once after a failed API call; `max_active_runs=1` stops two runs of a
+  DAG from writing at the same time, and `catchup=False` stops Airflow from
+  replaying every missed run after downtime.
+- **Two independent paths for live data.** The `gbfs_status` DAG collects
+  while the stack is running. A separate collector
+  ([Zzqc-chien/bikeflow-gbfs-collector](https://github.com/Zzqc-chien/bikeflow-gbfs-collector))
+  saves snapshots from GitHub Actions even when nobody's computer is on, and
+  `make backfill` loads them. Re-running the backfill only updates
+  `fetched_at` for rows that are already there.
+- **Same environment everywhere.** Versions are pinned in `requirements.txt`,
+  both images are built from it, and CI builds its test database from the
+  same `schema.sql` and `views.sql` as Docker (`scripts/init_db.py`).
+- **CI on every pull request.** Every pull request and every push to `main`
+  runs ruff and the full test suite (on the final run: 71 passed, 1 skipped; including an end-to-end test
+  from raw fixtures to database rows), so a red check is visible before
+  merging.
 
-- **The Poisson model is less accurate than the simple baseline**
-  (MAE 1.72 vs 1.58 for pickups). See *Model* for why. Adding station × hour
-  interaction features or per-station models would be the next step.
-- **Risk is estimated only at the end of the window.** A station that briefly
-  empties in the middle of the window and refills before `window_end` is not
-  flagged.
+### Security (Chien Zhang)
+
+- **No credentials in code or images.** Database settings come only from
+  environment variables (`POSTGRES_*`), read in one place (`bikeflow/db.py`).
+  Compose passes them from `.env`, which is in `.gitignore`; only
+  `.env.example` with a placeholder password is committed.
+- **CI uses a throwaway database.** The Postgres service in GitHub Actions
+  exists only for the run, so its password is not a secret.
+- **No SQL built from data.** Values always reach the database as query
+  parameters (`%s`) or through `COPY`. The only names put into SQL strings
+  (table and column names in the loaders) are constants in our code.
+- **No secrets needed at all.** All four sources are public APIs without keys,
+  and the dashboard only runs `SELECT` queries (it still uses the same database
+  user as the pipeline; a separate read-only role is a next step).
+- **Raw data stays out of git.** `data/` and `artifacts/` are ignored, so
+  downloads and model files are never pushed.
+- **Reviewed changes only.** `main` is protected: every change goes through a
+  pull request that needs an approval from another team member.
+
+### Modularity and reusability (Chien Zhang)
+
+- **Stages are connected by contracts, not by code.** A, B and C only share
+  the file formats F1–F5 and the five tables, so each stage was built and
+  tested on its own, and any stage can be rewritten without touching the
+  others.
+- **DAGs contain no business logic.** Every task calls one function from
+  `bikeflow/`. The same functions run from Airflow, from `make` targets, from
+  the backfill script and from tests, so each step has exactly one
+  implementation.
+- **One connection function, one upsert pattern.** Every module that touches
+  the database uses `get_conn()`. The upsert (COPY → temp table →
+  `ON CONFLICT`) is written once in `loaders.py` for any table and key, and the
+  live-status loader and the backfill share `load_status_frame()`.
+- **Reusable outside this project.** The collector repo works for any GBFS
+  bike-share system by changing one URL, and `scripts/init_db.py` prepares any
+  fresh Postgres the same way Docker does.
+
+## Operational notes (Chien Zhang, Chen Liu)
+
+Things to know when running the project. Design limitations and future work
+are in the [project report](docs/report.pdf) (section 7).
+
+- **Schema changes need a fresh volume.** `schema.sql` and `views.sql` only run
+  when the Postgres volume is empty, so after changing them run
+  `docker compose down -v` and load the data again.
+- **Run `make train` before turning on `forecast_hourly`.** Predictions need the
+  model files in `artifacts/`.
 - **First-start gap.** If a station's newest snapshot is in the previous hour
-  (for example 14:55 seen at 15:05), it needs the 14:00 forecast. The first
-  prediction run only starts at 15:00, so that station shows `no_data` until
-  `forecast_hourly` has run once.
-- **Projected bikes can be negative.** The formula does not clip at 0. A
-  negative value means expected demand exceeds the bikes on hand, and the
-  station is flagged as likely empty.
-- **Live predictions depend on the weather forecast.** They only cover hours
-  in the latest 48-hour forecast (F4). `forecast_hourly` refreshes it every
-  hour, but if that DAG stops, predictions run out after at most 48 hours and
-  stations turn `no_data`. Weather is a single Manhattan point for the whole
-  city.
-- **New stations are not predicted** until they have training history.
-- **Evaluation uses historical weather, live use uses forecasts**, so the
-  September MAE is an optimistic estimate of live accuracy.
-- **Few holidays in the data.** July to September only has 7/3, 7/4 and 9/7,
-  so the holiday effect is learned from very few days.
+  (for example 14:55 seen at 15:05), it needs that hour's forecast, so it shows
+  `no_data` until `forecast_hourly` has run once.
+- **Keep `forecast_hourly` on.** Predictions only cover the latest 48-hour
+  weather forecast; if the DAG stops, stations turn `no_data` within 48 hours.
+- **Projected bikes can be negative.** The risk formula does not clip at 0; a
+  negative value means expected demand exceeds the bikes on hand.
 
-## Team roles and AI use (all)
+For daily checks and fixes, see the [runbook](docs/runbook.md).
+
+## Team roles and AI use (all three)
+
+| Role | Name | GitHub | Owns |
+|---|---|---|---|
+| A | Xuechun Zhao | `xuechunz38-stack` | data ingestion, cleaning, quality checks, SQL analysis (A1–A8) |
+| B | Chien Zhang | `Zzqc-chien` | storage, orchestration, Docker, CI, architecture (B0–B7) |
+| C | Chen Liu | `chen04301121-cmyk` | features, model, risk view, dashboard (C1–C5) |
+
+Task numbers (A1, B4, C2…) are also used in code docstrings and pull request
+titles, so every file can be traced to its owner.
+
+**A (data ingestion and cleaning):** A1–A8 — trip download, station table,
+cleaning, station-hour table, quality checks, weather, SQL analysis queries and
+the integration test; the Data sources, SQL analysis, Data governance and
+Efficiency sections. Each of A's pull requests states that it was written with
+help from an AI coding assistant (Claude Code) and that A reviewed every line.
+
+**B (storage, orchestration, environment):** B0–B7 — the live-status
+collector, Docker Compose and Makefile, database schema and loaders, live
+status and backfill, the four Airflow DAGs, CI, and the architecture diagrams
+and ERD; the Overview, Setup, Architecture, Reliability, Security and
+Modularity sections.
+
+B's code and text were written with help from Claude, an AI assistant. B
+reviewed all of it, ran it locally and in Docker, and can explain each part.
+Each of B's pull requests says this in its description.
 
 **C (modeling, risk view, dashboard):** C1-C5 and the Model and Dashboard sections.
 
