@@ -191,15 +191,22 @@ def main() -> None:
     }
     view = pdk.ViewState(**NYC_CENTER, zoom=11)
     st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view, tooltip=tooltip))
+    n_no_data = count_of.get("no_data", 0)
     st.caption(
         "Red: likely out of bikes · Blue: likely out of docks · Grey: normal. "
-        "Stations without a valid snapshot or forecast are not drawn."
+        f"Not drawn: {n_no_data:,} of {df.height:,} stations with no valid "
+        "snapshot or forecast (no_data)."
     )
 
     # Part 4: table of at-risk stations
     st.subheader("Stations at risk")
     table = risk_table(df)
-    if table.is_empty():
+    if n_no_data == df.height:
+        st.warning(
+            "Live data is not ready: no station has both a recent GBFS snapshot "
+            "and a forecast. Turn on the gbfs_status and forecast_hourly DAGs."
+        )
+    elif table.is_empty():
         st.info("No station is currently at risk.")
     else:
         st.dataframe(table, hide_index=True, width="stretch")
