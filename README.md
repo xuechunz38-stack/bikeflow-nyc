@@ -134,6 +134,8 @@ deployment and the CI pipeline.
 
 ## Data sources and cleaning (Xuechun Zhao)
 
+Every column of every table is described in the [data dictionary](docs/data_dictionary.md).
+
 All numbers in this README and in the report come from one clean run on
 2026-11-29. The station list (F1) is downloaded live from GBFS, so a later run
 can differ slightly when stations are added or removed.
