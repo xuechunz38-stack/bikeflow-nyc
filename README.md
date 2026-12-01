@@ -276,6 +276,8 @@ Query 5 needs `make train` first, because it reads the September predictions.
 
 ## Model (Chen Liu)
 
+A one-page summary of the model is in the [model card](docs/model_card.md).
+
 ### What the model predicts
 
 For every station and every hour, two numbers: how many bikes will be
@@ -600,8 +602,10 @@ Each of B's pull requests says this in its description.
 
 **C (modeling, risk view, dashboard):** C1-C5 and the Model and Dashboard sections.
 
-C's code (features, training, predictions, risk view, dashboard and their
-tests) and this text were written with help from Claude, an AI assistant.
-C reviewed all of it, ran it against the real data, and can explain each part.
-Each of C's pull requests says this in its description.
+Most of C's code (features, training, predictions, risk view, dashboard and
+their tests) and this text was drafted by Claude, an AI assistant. C ran
+everything locally against the real data, reported the problems found while
+testing (for example the dashboard map and chart bugs), reviewed the final
+code, and can explain each part. Each of C's pull requests says this in its
+description.
 
